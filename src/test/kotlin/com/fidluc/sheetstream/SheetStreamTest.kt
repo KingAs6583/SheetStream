@@ -382,6 +382,521 @@ class SheetStreamTest {
             tempFile.delete()
         }
     }
+
+    @Test
+    fun testBiff8XlsMultiSheetAndAllRecordTypes() {
+        val wbBos = ByteArrayOutputStream()
+        fun writeU16(out: ByteArrayOutputStream, v: Int) {
+            out.write(v and 0xFF)
+            out.write((v ushr 8) and 0xFF)
+        }
+        fun writeU32(out: ByteArrayOutputStream, v: Long) {
+            out.write((v and 0xFF).toInt())
+            out.write(((v ushr 8) and 0xFF).toInt())
+            out.write(((v ushr 16) and 0xFF).toInt())
+            out.write(((v ushr 24) and 0xFF).toInt())
+        }
+        fun writeF64(out: ByteArrayOutputStream, d: Double) {
+            val bits = java.lang.Double.doubleToRawLongBits(d)
+            writeU32(out, bits and 0xFFFFFFFFL)
+            writeU32(out, (bits ushr 32) and 0xFFFFFFFFL)
+        }
+        fun writeRecord(out: ByteArrayOutputStream, id: Int, payload: ByteArray) {
+            writeU16(out, id)
+            writeU16(out, payload.size)
+            out.write(payload)
+        }
+        fun rec(id: Int, block: (ByteArrayOutputStream) -> Unit): ByteArray {
+            val p = ByteArrayOutputStream()
+            block(p)
+            val r = ByteArrayOutputStream()
+            writeRecord(r, id, p.toByteArray())
+            return r.toByteArray()
+        }
+
+        // Globals BOF + CODEPAGE + DATEMODE
+        wbBos.write(rec(0x0809) { p ->
+            writeU16(p, 0x0600) // BIFF8
+            writeU16(p, 0x0005) // Workbook globals
+            p.write(ByteArray(12))
+        })
+        wbBos.write(rec(0x0042) { p -> writeU16(p, 1252) })
+        wbBos.write(rec(0x0022) { p -> writeU16(p, 0) }) // 1900 date mode
+
+        // Placeholders for 2 BOUND_SHEET8 records (we'll patch lbPlyPos after globals)
+        val bs1Pos = wbBos.size()
+        wbBos.write(rec(0x0085) { p ->
+            writeU32(p, 0L)
+            writeU16(p, 0x0000)
+            p.write(7) // cch = 7 ("Summary")
+            p.write(0) // compressed
+            p.write("Summary".toByteArray(Charsets.ISO_8859_1))
+        })
+        val bs2Pos = wbBos.size()
+        wbBos.write(rec(0x0085) { p ->
+            writeU32(p, 0L)
+            writeU16(p, 0x0000)
+            p.write(7) // cch = 7 ("Details")
+            p.write(0)
+            p.write("Details".toByteArray(Charsets.ISO_8859_1))
+        })
+
+        // Build SST + CONTINUE spanning > 8224 bytes
+        val longStr = "A".repeat(8220) // forces string to cross into CONTINUE
+        val sstPayload1 = ByteArrayOutputStream()
+        writeU32(sstPayload1, 3L) // cstTotal
+        writeU32(sstPayload1, 3L) // cstUnique
+        // String 0: "Header"
+        writeU16(sstPayload1, 6)
+        sstPayload1.write(0)
+        sstPayload1.write("Header".toByteArray(Charsets.ISO_8859_1))
+        // String 1: longStr (split across SST and CONTINUE)
+        val firstPartLen = 8224 - sstPayload1.size() - 3
+        writeU16(sstPayload1, longStr.length)
+        sstPayload1.write(0) // compressed
+        sstPayload1.write(longStr.substring(0, firstPartLen).toByteArray(Charsets.ISO_8859_1))
+        writeRecord(wbBos, 0x00FC, sstPayload1.toByteArray())
+
+        val contPayload = ByteArrayOutputStream()
+        contPayload.write(0) // continuation grbit: compressed
+        contPayload.write(longStr.substring(firstPartLen).toByteArray(Charsets.ISO_8859_1))
+        // String 2: "SecondSheet" (UTF-16LE)
+        writeU16(contPayload, 11)
+        contPayload.write(1)
+        contPayload.write("SecondSheet".toByteArray(Charsets.UTF_16LE))
+        writeRecord(wbBos, 0x003C, contPayload.toByteArray())
+
+        // Globals EOF
+        wbBos.write(rec(0x000A) {})
+
+        // Sheet 1 ("Summary")
+        val sheet1Offset = wbBos.size().toLong()
+        wbBos.write(rec(0x0809) { p ->
+            writeU16(p, 0x0600)
+            writeU16(p, 0x0010) // Worksheet
+            p.write(ByteArray(12))
+        })
+        // Row 0: LABELSST(0) at col 0, LABEL("Inline") at col 1
+        wbBos.write(rec(0x00FD) { p ->
+            writeU16(p, 0); writeU16(p, 0); writeU16(p, 0); writeU32(p, 0L)
+        })
+        wbBos.write(rec(0x0204) { p ->
+            writeU16(p, 0); writeU16(p, 1); writeU16(p, 0)
+            writeU16(p, 6); p.write(0); p.write("Inline".toByteArray(Charsets.ISO_8859_1))
+        })
+        // Row 1: NUMBER(1234.56) at col 0, RK(int 42) at col 1, RK(19.99) at col 2, MULRK(100, 2.5) at cols 3..4
+        wbBos.write(rec(0x0203) { p ->
+            writeU16(p, 1); writeU16(p, 0); writeU16(p, 0); writeF64(p, 1234.56)
+        })
+        wbBos.write(rec(0x027E) { p ->
+            writeU16(p, 1); writeU16(p, 1); writeU16(p, 0)
+            writeU32(p, ((42 shl 2) or 0x02).toLong()) // RK int 42
+        })
+        wbBos.write(rec(0x027E) { p ->
+            writeU16(p, 1); writeU16(p, 2); writeU16(p, 0)
+            writeU32(p, ((1999 shl 2) or 0x03).toLong()) // RK int 1999 / 100 = 19.99
+        })
+        wbBos.write(rec(0x00BD) { p ->
+            writeU16(p, 1); writeU16(p, 3) // row 1, colFirst 3
+            writeU16(p, 0); writeU32(p, ((100 shl 2) or 0x02).toLong())
+            writeU16(p, 0); writeU32(p, ((250 shl 2) or 0x03).toLong())
+            writeU16(p, 4) // colLast 4
+        })
+        // Row 2: FORMULA numeric(300.5) at col 0, FORMULA string + STRING("OK") at col 1, FORMULA bool(true) at col 2, BOOLERR(err #DIV/0!) at col 3
+        wbBos.write(rec(0x0006) { p ->
+            writeU16(p, 2); writeU16(p, 0); writeU16(p, 0)
+            writeF64(p, 300.5)
+            writeU16(p, 0); writeU32(p, 0L); writeU16(p, 0)
+        })
+        wbBos.write(rec(0x0006) { p ->
+            writeU16(p, 2); writeU16(p, 1); writeU16(p, 0)
+            val markerBits = (0xFFFFL shl 48) or 0x00L
+            writeU32(p, markerBits and 0xFFFFFFFFL)
+            writeU32(p, (markerBits ushr 32) and 0xFFFFFFFFL)
+            writeU16(p, 0); writeU32(p, 0L); writeU16(p, 0)
+        })
+        wbBos.write(rec(0x0207) { p ->
+            writeU16(p, 2); p.write(0); p.write("OK".toByteArray(Charsets.ISO_8859_1))
+        })
+        wbBos.write(rec(0x0006) { p ->
+            writeU16(p, 2); writeU16(p, 2); writeU16(p, 0)
+            val boolBits = (0xFFFFL shl 48) or (1L shl 16) or 0x01L
+            writeU32(p, boolBits and 0xFFFFFFFFL)
+            writeU32(p, (boolBits ushr 32) and 0xFFFFFFFFL)
+            writeU16(p, 0); writeU32(p, 0L); writeU16(p, 0)
+        })
+        wbBos.write(rec(0x0205) { p ->
+            writeU16(p, 2); writeU16(p, 3); writeU16(p, 0)
+            p.write(0x07); p.write(1) // #DIV/0!
+        })
+        // Row 3: LABELSST(1) (the split long string)
+        wbBos.write(rec(0x00FD) { p ->
+            writeU16(p, 3); writeU16(p, 0); writeU16(p, 0); writeU32(p, 1L)
+        })
+        wbBos.write(rec(0x000A) {}) // Sheet 1 EOF
+
+        // Sheet 2 ("Details")
+        val sheet2Offset = wbBos.size().toLong()
+        wbBos.write(rec(0x0809) { p ->
+            writeU16(p, 0x0600); writeU16(p, 0x0010); p.write(ByteArray(12))
+        })
+        wbBos.write(rec(0x00FD) { p ->
+            writeU16(p, 0); writeU16(p, 0); writeU16(p, 0); writeU32(p, 2L)
+        })
+        wbBos.write(rec(0x000A) {}) // Sheet 2 EOF
+
+        val wbBytes = wbBos.toByteArray()
+        // Patch BOUND_SHEET8 lbPlyPos (at record header + 4)
+        fun patchU32(arr: ByteArray, off: Int, v: Long) {
+            arr[off] = (v and 0xFF).toByte()
+            arr[off + 1] = ((v ushr 8) and 0xFF).toByte()
+            arr[off + 2] = ((v ushr 16) and 0xFF).toByte()
+            arr[off + 3] = ((v ushr 24) and 0xFF).toByte()
+        }
+        patchU32(wbBytes, bs1Pos + 4, sheet1Offset)
+        patchU32(wbBytes, bs2Pos + 4, sheet2Offset)
+
+        val ole2Bytes = buildTestOle2Xls(wbBytes, useMiniStream = false)
+        val tempFile = File.createTempFile("sheetstream_biff8_", ".xls")
+        try {
+            tempFile.writeBytes(ole2Bytes)
+
+            // Verify via File and InputStream (extensionless simulation)
+            for (useStream in listOf(false, true)) {
+                val readBlock: SheetReaderScope.() -> Unit = {
+                    assertEquals(listOf("Summary", "Details"), sheetNames)
+                    sheet("Summary") {
+                        val rows = toRowList()
+                        assertEquals(4, rows.size)
+                        assertEquals("Header", rows[0].getString(1))
+                        assertEquals("Inline", rows[0].getString(2))
+
+                        assertEquals(1234.56, rows[1].getDouble(1))
+                        assertEquals(42, rows[1].getInt(2))
+                        assertEquals(19.99, rows[1].getDouble(3))
+                        assertEquals(100, rows[1].getInt(4))
+                        assertEquals(2.5, rows[1].getDouble(5))
+
+                        assertEquals(300.5, rows[2].getDouble(1))
+                        assertEquals("OK", rows[2].getString(2))
+                        assertEquals(true, rows[2].getBoolean(3))
+                        assertEquals("#DIV/0!", rows[2].getString(4))
+
+                        assertEquals(longStr, rows[3].getString(1))
+                    }
+                    sheet(1) {
+                        val rows = toRowList()
+                        assertEquals(1, rows.size)
+                        assertEquals("SecondSheet", rows[0].getString(1))
+                    }
+                }
+                if (useStream) {
+                    ole2Bytes.inputStream().readSpreadsheet(block = readBlock)
+                } else {
+                    tempFile.readSpreadsheet(block = readBlock)
+                }
+            }
+        } finally {
+            tempFile.delete()
+        }
+    }
+
+    @Test
+    fun testBiff8MiniStreamAndLimits() {
+        val wbBos = ByteArrayOutputStream()
+        fun writeU16(out: ByteArrayOutputStream, v: Int) {
+            out.write(v and 0xFF); out.write((v ushr 8) and 0xFF)
+        }
+        fun writeU32(out: ByteArrayOutputStream, v: Long) {
+            out.write((v and 0xFF).toInt()); out.write(((v ushr 8) and 0xFF).toInt())
+            out.write(((v ushr 16) and 0xFF).toInt()); out.write(((v ushr 24) and 0xFF).toInt())
+        }
+        fun writeRec(id: Int, payload: ByteArray) {
+            writeU16(wbBos, id); writeU16(wbBos, payload.size); wbBos.write(payload)
+        }
+
+        // Minimal BIFF8 workbook (< 4096 bytes -> stored in Mini-Stream)
+        writeRec(0x0809, ByteArray(16).apply { this[1] = 0x06; this[2] = 0x05 })
+        val bsPos = wbBos.size()
+        val bsPayload = ByteArrayOutputStream()
+        writeU32(bsPayload, 0L); writeU16(bsPayload, 0)
+        bsPayload.write(4); bsPayload.write(0); bsPayload.write("Mini".toByteArray(Charsets.ISO_8859_1))
+        writeRec(0x0085, bsPayload.toByteArray())
+
+        val sst = ByteArrayOutputStream()
+        writeU32(sst, 2L); writeU32(sst, 2L)
+        writeU16(sst, 1); sst.write(0); sst.write("A".toByteArray(Charsets.ISO_8859_1))
+        writeU16(sst, 1); sst.write(0); sst.write("B".toByteArray(Charsets.ISO_8859_1))
+        writeRec(0x00FC, sst.toByteArray())
+        writeRec(0x000A, ByteArray(0))
+
+        val sheetOffset = wbBos.size().toLong()
+        writeRec(0x0809, ByteArray(16).apply { this[1] = 0x06; this[2] = 0x10 })
+        val cell1 = ByteArrayOutputStream()
+        writeU16(cell1, 0); writeU16(cell1, 0); writeU16(cell1, 0); writeU32(cell1, 0L)
+        writeRec(0x00FD, cell1.toByteArray())
+        val cell2 = ByteArrayOutputStream()
+        writeU16(cell2, 1); writeU16(cell2, 0); writeU16(cell2, 0); writeU32(cell2, 1L)
+        writeRec(0x00FD, cell2.toByteArray())
+        writeRec(0x000A, ByteArray(0))
+
+        val wbBytes = wbBos.toByteArray()
+        wbBytes[bsPos + 4] = (sheetOffset and 0xFF).toByte()
+        wbBytes[bsPos + 5] = ((sheetOffset ushr 8) and 0xFF).toByte()
+
+        val ole2Bytes = buildTestOle2Xls(wbBytes, useMiniStream = true)
+        ole2Bytes.inputStream().readSpreadsheet {
+            assertEquals(listOf("Mini"), sheetNames)
+            sheet("Mini") {
+                val rows = toRowList()
+                assertEquals(2, rows.size)
+                assertEquals("A", rows[0].getString(1))
+                assertEquals("B", rows[1].getString(1))
+            }
+        }
+
+        // Enforce maxSharedStrings
+        var caughtSstLimit = false
+        try {
+            ole2Bytes.inputStream().readSpreadsheet(ReaderConfig(maxSharedStrings = 1)) {}
+        } catch (e: SheetStreamLimitExceededException) {
+            caughtSstLimit = (e.limitType == LimitType.SHARED_STRINGS)
+        }
+        assertTrue(caughtSstLimit, "Must enforce maxSharedStrings on BIFF8")
+
+        // Enforce maxRowsPerSheet
+        var caughtRowLimit = false
+        try {
+            ole2Bytes.inputStream().readSpreadsheet(ReaderConfig(maxRowsPerSheet = 1)) {
+                sheet("Mini") { forEachRow { } }
+            }
+        } catch (e: SheetStreamLimitExceededException) {
+            caughtRowLimit = (e.limitType == LimitType.ROW_COUNT)
+        }
+        assertTrue(caughtRowLimit, "Must enforce maxRowsPerSheet on BIFF8")
+    }
+
+    @Test
+    fun testHtmlTableXlsReading() {
+        val html = """
+            <!DOCTYPE html>
+            <html>
+            <head><style>td { color: black; }</style></head>
+            <body>
+            <table>
+                <tr><th>Date</th><th>Description &amp; Notes</th><th>Amount</th></tr>
+                <tr><td>2026-01-15</td><td>Coffee &lt;Shop&gt;&nbsp;</td><td>450.75</td></tr>
+                <tr><td colspan="2">Total &#8377;</td><td>450.75</td></tr>
+            </table>
+            <table>
+                <tr><td>Second Table</td></tr>
+            </table>
+            </body>
+            </html>
+        """.trimIndent()
+        val bytesWithBom = byteArrayOf(0xEF.toByte(), 0xBB.toByte(), 0xBF.toByte()) + html.toByteArray(Charsets.UTF_8)
+
+        val tempFile = File.createTempFile("sheetstream_html_", ".xls")
+        try {
+            tempFile.writeBytes(bytesWithBom)
+            for (useStream in listOf(false, true)) {
+                val verify: SheetReaderScope.() -> Unit = {
+                    assertEquals(listOf("Sheet1", "Sheet2"), sheetNames)
+                    sheet("Sheet1") {
+                        val rows = toRowList()
+                        assertEquals(3, rows.size)
+                        assertEquals(listOf("Date", "Description & Notes", "Amount"), rows[0].toList())
+                        assertEquals("2026-01-15", rows[1].getString(1))
+                        assertEquals("Coffee <Shop>", rows[1].getString(2))
+                        assertEquals(450.75, rows[1].getDouble(3))
+                        assertEquals("Total \u20B9", rows[2].getString(1))
+                        assertEquals(null, rows[2].getString(2))
+                        assertEquals(450.75, rows[2].getDouble(3))
+                    }
+                    sheet(1) {
+                        val rows = toRowList()
+                        assertEquals(1, rows.size)
+                        assertEquals("Second Table", rows[0].getString(1))
+                    }
+                }
+                if (useStream) {
+                    bytesWithBom.inputStream().readSpreadsheet(block = verify)
+                } else {
+                    tempFile.readSpreadsheet(block = verify)
+                }
+            }
+        } finally {
+            tempFile.delete()
+        }
+    }
+
+    @Test
+    fun testSpreadsheetMlXlsReading() {
+        val xml = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <Workbook xmlns="urn:schemas-microsoft-com:office:spreadsheet"
+                      xmlns:ss="urn:schemas-microsoft-com:office:spreadsheet">
+              <Worksheet ss:Name="Ledger">
+                <Table>
+                  <Row>
+                    <Cell><Data ss:Type="String">Account</Data></Cell>
+                    <Cell><Data ss:Type="String">Balance</Data></Cell>
+                  </Row>
+                  <Row ss:Index="4">
+                    <Cell><Data ss:Type="String">Savings</Data></Cell>
+                    <Cell ss:Index="3"><Data ss:Type="Number">9500.25</Data></Cell>
+                  </Row>
+                </Table>
+              </Worksheet>
+              <Worksheet ss:Name="Meta">
+                <Table>
+                  <Row><Cell><Data ss:Type="String">Done</Data></Cell></Row>
+                </Table>
+              </Worksheet>
+            </Workbook>
+        """.trimIndent()
+        val tempFile = File.createTempFile("sheetstream_xml_", ".xls")
+        try {
+            tempFile.writeText(xml, Charsets.UTF_8)
+            for (useStream in listOf(false, true)) {
+                val verify: SheetReaderScope.() -> Unit = {
+                    assertEquals(listOf("Ledger", "Meta"), sheetNames)
+                    sheet("Ledger") {
+                        val rows = toRowList()
+                        assertEquals(2, rows.size)
+                        assertEquals(1, rows[0].rowNumber)
+                        assertEquals("Account", rows[0].getString(1))
+                        assertEquals("Balance", rows[0].getString(2))
+
+                        assertEquals(4, rows[1].rowNumber)
+                        assertEquals("Savings", rows[1].getString(1))
+                        assertEquals(null, rows[1].getString(2))
+                        assertEquals(9500.25, rows[1].getDouble(3))
+                    }
+                    sheet("Meta") {
+                        val rows = toRowList()
+                        assertEquals(1, rows.size)
+                        assertEquals("Done", rows[0].getString(1))
+                    }
+                }
+                if (useStream) {
+                    xml.byteInputStream(Charsets.UTF_8).readSpreadsheet(block = verify)
+                } else {
+                    tempFile.readSpreadsheet(block = verify)
+                }
+            }
+        } finally {
+            tempFile.delete()
+        }
+    }
+
+    @Test
+    fun testUnrecognizedFormatThrowsInvalidSpreadsheetException() {
+        var threw = false
+        try {
+            "Not a spreadsheet at all".byteInputStream().readSpreadsheet {}
+        } catch (_: InvalidSpreadsheetException) {
+            threw = true
+        }
+        assertTrue(threw, "Unrecognized format must throw InvalidSpreadsheetException")
+    }
+
+    private fun buildTestOle2Xls(workbookBytes: ByteArray, useMiniStream: Boolean): ByteArray {
+        val sectorSize = 512
+        val miniSectorSize = 64
+        fun putU16(buf: ByteArray, off: Int, v: Int) {
+            buf[off] = (v and 0xFF).toByte()
+            buf[off + 1] = ((v ushr 8) and 0xFF).toByte()
+        }
+        fun putI32(buf: ByteArray, off: Int, v: Int) {
+            buf[off] = (v and 0xFF).toByte()
+            buf[off + 1] = ((v ushr 8) and 0xFF).toByte()
+            buf[off + 2] = ((v ushr 16) and 0xFF).toByte()
+            buf[off + 3] = ((v ushr 24) and 0xFF).toByte()
+        }
+        fun writeDirEntry(buf: ByteArray, entryIdx: Int, name: String, type: Int, startSect: Int, size: Int) {
+            val off = entryIdx * 128
+            val nameBytes = name.toByteArray(Charsets.UTF_16LE)
+            System.arraycopy(nameBytes, 0, buf, off, nameBytes.size)
+            putU16(buf, off + 64, nameBytes.size + 2)
+            buf[off + 66] = type.toByte()
+            putI32(buf, off + 116, startSect)
+            putI32(buf, off + 120, size)
+        }
+
+        val header = ByteArray(sectorSize)
+        val sig = byteArrayOf(0xD0.toByte(), 0xCF.toByte(), 0x11.toByte(), 0xE0.toByte(), 0xA1.toByte(), 0xB1.toByte(), 0x1A.toByte(), 0xE1.toByte())
+        System.arraycopy(sig, 0, header, 0, 8)
+        putU16(header, 24, 0x003E)
+        putU16(header, 26, 0x0003)
+        putU16(header, 28, 0xFFFE)
+        putU16(header, 30, 9) // 512
+        putU16(header, 32, 6) // 64
+        putI32(header, 44, 1) // csectFat = 1
+        putI32(header, 48, 1) // sectDirStart = 1
+        putI32(header, 56, 4096) // miniStreamCutoff
+        putI32(header, 68, -2) // sectDifatStart = ENDOFCHAIN
+        putI32(header, 72, 0)
+        for (i in 0 until 109) putI32(header, 76 + i * 4, -1)
+        putI32(header, 76, 0) // FAT at sector 0
+
+        val fat = ByteArray(sectorSize) { 0xFF.toByte() }
+        putI32(fat, 0, -3) // FATSECT
+        putI32(fat, 4, -2) // Dir sector 1 -> ENDOFCHAIN
+
+        val dir = ByteArray(sectorSize)
+
+        val out = ByteArrayOutputStream()
+        if (useMiniStream) {
+            val miniSectors = (workbookBytes.size + miniSectorSize - 1) / miniSectorSize
+            val containerSectors = ((miniSectors * miniSectorSize) + sectorSize - 1) / sectorSize
+            putI32(header, 60, 2) // sectMiniFatStart = 2
+            putI32(header, 64, 1) // csectMiniFat = 1
+
+            putI32(fat, 8, -2) // MiniFAT sector 2 -> ENDOFCHAIN
+            for (i in 0 until containerSectors) {
+                val next = if (i == containerSectors - 1) -2 else (3 + i + 1)
+                putI32(fat, (3 + i) * 4, next)
+            }
+
+            val miniFat = ByteArray(sectorSize) { 0xFF.toByte() }
+            for (i in 0 until miniSectors) {
+                val next = if (i == miniSectors - 1) -2 else (i + 1)
+                putI32(miniFat, i * 4, next)
+            }
+
+            writeDirEntry(dir, 0, "Root Entry", 5, 3, miniSectors * miniSectorSize)
+            writeDirEntry(dir, 1, "Workbook", 2, 0, workbookBytes.size)
+
+            out.write(header)
+            out.write(fat)
+            out.write(dir)
+            out.write(miniFat)
+            out.write(workbookBytes)
+            val pad = containerSectors * sectorSize - workbookBytes.size
+            if (pad > 0) out.write(ByteArray(pad))
+        } else {
+            val wbSectors = (workbookBytes.size + sectorSize - 1) / sectorSize
+            putI32(header, 60, -2) // no MiniFAT
+            putI32(header, 64, 0)
+
+            for (i in 0 until wbSectors) {
+                val next = if (i == wbSectors - 1) -2 else (2 + i + 1)
+                putI32(fat, (2 + i) * 4, next)
+            }
+
+            writeDirEntry(dir, 0, "Root Entry", 5, -2, 0)
+            writeDirEntry(dir, 1, "Workbook", 2, 2, workbookBytes.size)
+
+            out.write(header)
+            out.write(fat)
+            out.write(dir)
+            out.write(workbookBytes)
+            val pad = wbSectors * sectorSize - workbookBytes.size
+            if (pad > 0) out.write(ByteArray(pad))
+        }
+        return out.toByteArray()
+    }
 }
 
 

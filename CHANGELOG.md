@@ -5,6 +5,14 @@ All notable changes to SheetStream will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.0] - 2026-12-11
+
+### Added
+
+- **Streaming .xls Reader (OLE2 / BIFF8)**: Zero-dependency, O(1) memory streaming parser for binary Excel 97-2003 (`.xls`) files via `RandomAccessFile` supporting FAT, DIFAT, Mini-Stream/MiniFAT, `BOUND_SHEET8`, `DATEMODE`, `SST` + `CONTINUE`, `LABELSST`, `LABEL`, `RSTRING`, `NUMBER`, `RK`, `MULRK`, `FORMULA` (cached numeric, `STRING`, boolean, error), and `BOOLERR`.
+- **Streaming HTML and SpreadsheetML Fallback**: Automatic detection and O(1) streaming support for HTML `<table>` and XML SpreadsheetML 2003 files exported with a `.xls` extension, including `colspan` expansion, `ss:Index` sparse positioning, and HTML entity unescaping.
+- **Magic-Byte Format Detection**: Unified `SheetStream.read(file / inputStream, config)` auto-detects `.xlsx`, binary `.xls`, HTML tables, and SpreadsheetML from leading bytes without relying on filename extensions.
+
 ## [1.0.0] - 2026-10-24
 
 ### Added
